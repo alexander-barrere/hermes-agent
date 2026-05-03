@@ -285,6 +285,12 @@ Each result includes:
 - `context` — 1 message before and after the match (content truncated to 200 chars)
 - `source`, `model`, `session_started` — from the parent session
 
+The `session_search` tool has two retrieval modes:
+- `mode="extractive"` — default. Returns BM25/FTS snippets plus nearby context, grouped by session. It does not hydrate full transcripts or call an auxiliary LLM, so it is the cheapest/default recall path.
+- `mode="summarize"` — opt-in. Hydrates matching session transcripts, compacts them, and asks the auxiliary model for synthesized recaps. Use only when snippets are insufficient.
+
+This keeps exact lexical recall fast for paths, hostnames, command names, errors, package names, and model filenames while avoiding full-session summarization token cost on routine lookups.
+
 The `_sanitize_fts5_query()` method handles edge cases:
 - Strips unmatched quotes and special characters
 - Wraps hyphenated terms in quotes (`chat-send` → `"chat-send"`)

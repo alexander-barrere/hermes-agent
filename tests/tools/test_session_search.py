@@ -234,7 +234,7 @@ class TestSessionSearchConcurrency:
             {"role": "assistant", "content": "response"},
         ]
 
-        result = json.loads(session_search(query="message", db=mock_db, limit=3))
+        result = json.loads(session_search(query="message", db=mock_db, limit=3, mode="summarize"))
 
         assert result["success"] is True
         assert result["count"] == 3
@@ -311,6 +311,62 @@ class TestSessionSearch:
         mock_db = object()
         result = json.loads(session_search(query="   ", db=mock_db))
         assert result["success"] is False
+
+    def test_default_extract_mode_returns_bm25_snippets_without_llm(self):
+        """Default search should be zero-LLM extractive recall to save tokens."""
+        from unittest.mock import MagicMock, AsyncMock, patch as _patch
+        from tools.session_search_tool import session_search
+
+        mock_db = MagicMock()
+        mock_db.search_messages.return_value = [
+            {
+                "session_id": "s1",
+                "role": "user",
+                "snippet": ">>>docker<<< networking",
+                "context": [{"role": "assistant", "content": "prior answer"}],
+                "source": "cli",
+                "session_started": 1709500000,
+                "model": "test",
+            }
+        ]
+        mock_db.get_session.return_value = {"parent_session_id": None}
+
+        with _patch("tools.session_search_tool.async_call_llm", new_callable=AsyncMock) as llm:
+            result = json.loads(session_search(query="docker", db=mock_db))
+
+        assert result["success"] is True
+        assert result["mode"] == "extractive"
+        assert result["count"] == 1
+        assert result["results"][0]["matches"][0]["snippet"] == "**docker** networking"
+        llm.assert_not_called()
+        mock_db.get_messages_as_conversation.assert_not_called()
+
+    def test_summarize_mode_uses_auxiliary_summarizer(self, monkeypatch):
+        """Callers can still opt into synthesized full-session recaps."""
+        from unittest.mock import MagicMock
+        from tools.session_search_tool import session_search
+
+        async def fake_summarize(_text, _query, _meta):
+            return "synthesized recap"
+
+        monkeypatch.setattr("tools.session_search_tool._summarize_session", fake_summarize)
+        monkeypatch.setattr("model_tools._run_async", lambda coro: asyncio.run(coro))
+
+        mock_db = MagicMock()
+        mock_db.search_messages.return_value = [
+            {"session_id": "s1", "source": "cli", "session_started": 1709500000, "model": "test"}
+        ]
+        mock_db.get_session.return_value = {"parent_session_id": None, "source": "cli", "started_at": 1709500000}
+        mock_db.get_messages_as_conversation.return_value = [
+            {"role": "user", "content": "docker"},
+            {"role": "assistant", "content": "answer"},
+        ]
+
+        result = json.loads(session_search(query="docker", db=mock_db, mode="summarize"))
+
+        assert result["success"] is True
+        assert result["results"][0]["summary"] == "synthesized recap"
+        mock_db.get_messages_as_conversation.assert_called_once_with("s1")
 
     def test_current_session_excluded(self):
         """session_search should never return the current session."""

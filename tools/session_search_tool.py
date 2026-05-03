@@ -25,6 +25,7 @@ from typing import Dict, Any, List, Optional, Union
 from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 MAX_SESSION_CHARS = 100_000
 MAX_SUMMARY_TOKENS = 10000
+MAX_EXTRACTIVE_SNIPPETS_PER_SESSION = 3
 
 
 def _get_session_search_max_concurrency(default: int = 3) -> int:
@@ -316,10 +317,57 @@ def _list_recent_sessions(db, limit: int, current_session_id: str = None) -> str
         return tool_error(f"Failed to list recent sessions: {e}", success=False)
 
 
+def _format_extractive_match(match: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a compact, sourced match excerpt from an FTS result row."""
+    snippet = (match.get("snippet") or "").replace(">>>", "**").replace("<<<", "**")
+    context = []
+    for item in match.get("context") or []:
+        role = item.get("role", "unknown")
+        content = (item.get("content") or "").strip()
+        if content:
+            context.append({"role": role, "content": content})
+    return {
+        "role": match.get("role"),
+        "tool_name": match.get("tool_name"),
+        "snippet": snippet,
+        "context": context,
+    }
+
+
+def _build_extractive_results(
+    grouped_sessions: Dict[str, Dict[str, Any]],
+    query: str,
+) -> List[Dict[str, Any]]:
+    """Build zero-LLM BM25 recall results from grouped FTS matches.
+
+    This is intentionally compact: it returns the highest-ranked snippets and
+    immediate message context instead of sending full transcripts to an
+    auxiliary summarizer. Callers can rerun with mode='summarize' when they need
+    synthesis over the whole conversation.
+    """
+    results = []
+    for session_id, info in grouped_sessions.items():
+        first = info["first"]
+        matches = info.get("matches", [])[:MAX_EXTRACTIVE_SNIPPETS_PER_SESSION]
+        results.append({
+            "session_id": session_id,
+            "when": _format_timestamp(first.get("session_started")),
+            "source": first.get("source", "unknown"),
+            "model": first.get("model"),
+            "summary": (
+                f"BM25/extractive recall for '{query}'. "
+                "No LLM summarization was used; rerun with mode='summarize' for synthesis."
+            ),
+            "matches": [_format_extractive_match(m) for m in matches],
+        })
+    return results
+
+
 def session_search(
     query: str,
     role_filter: str = None,
     limit: int = 3,
+    mode: str = "extractive",
     db=None,
     current_session_id: str = None,
 ) -> str:
@@ -341,6 +389,10 @@ def session_search(
         except (TypeError, ValueError):
             limit = 3
     limit = max(1, min(limit, 5))  # Clamp to [1, 5]
+
+    mode = (mode or "extractive").strip().lower()
+    if mode not in {"extractive", "summarize"}:
+        mode = "extractive"
 
     # Recent sessions mode: when query is empty, return metadata for recent sessions.
     # No LLM calls — just DB queries for titles, previews, timestamps.
@@ -406,7 +458,9 @@ def session_search(
 
         # Group by resolved (parent) session_id, dedup, skip the current
         # session lineage. Compression and delegation create child sessions
-        # that still belong to the same active conversation.
+        # that still belong to the same active conversation. Keep a few
+        # top-ranked BM25 snippets per session so the default extractive mode
+        # can answer without loading/summarizing full transcripts.
         seen_sessions = {}
         for result in raw_results:
             raw_sid = result["session_id"]
@@ -420,13 +474,41 @@ def session_search(
             if resolved_sid not in seen_sessions:
                 result = dict(result)
                 result["session_id"] = resolved_sid
-                seen_sessions[resolved_sid] = result
-            if len(seen_sessions) >= limit:
+                seen_sessions[resolved_sid] = {"first": result, "matches": [result]}
+            elif len(seen_sessions[resolved_sid]["matches"]) < MAX_EXTRACTIVE_SNIPPETS_PER_SESSION:
+                seen_sessions[resolved_sid]["matches"].append(dict(result))
+            if len(seen_sessions) >= limit and all(
+                len(info["matches"]) >= MAX_EXTRACTIVE_SNIPPETS_PER_SESSION
+                for info in seen_sessions.values()
+            ):
                 break
+
+        if not seen_sessions:
+            return json.dumps({
+                "success": True,
+                "query": query,
+                "mode": mode,
+                "results": [],
+                "count": 0,
+                "sessions_searched": 0,
+            }, ensure_ascii=False)
+
+        if mode == "extractive":
+            summaries = _build_extractive_results(seen_sessions, query)
+            return json.dumps({
+                "success": True,
+                "query": query,
+                "mode": "extractive",
+                "results": summaries,
+                "count": len(summaries),
+                "sessions_searched": len(seen_sessions),
+                "token_savings": "Used BM25 snippets/context only; no auxiliary LLM summarization or full-transcript prompt.",
+            }, ensure_ascii=False)
 
         # Prepare all sessions for parallel summarization
         tasks = []
-        for session_id, match_info in seen_sessions.items():
+        for session_id, info in seen_sessions.items():
+            match_info = info["first"]
             try:
                 messages = db.get_messages_as_conversation(session_id)
                 if not messages:
@@ -536,7 +618,8 @@ SESSION_SEARCH_SCHEMA = {
         "Returns titles, previews, and timestamps. Zero LLM cost, instant. "
         "Start here when the user asks what were we working on or what did we do recently.\n"
         "2. Keyword search (with query): Search for specific topics across all past sessions. "
-        "Returns LLM-generated summaries of matching sessions.\n\n"
+        "By default returns compact BM25-ranked snippets with nearby context and does not call another LLM. "
+        "Set mode='summarize' only when you need synthesized recaps of whole matching sessions.\n\n"
         "USE THIS PROACTIVELY when:\n"
         "- The user says 'we did this before', 'remember when', 'last time', 'as I mentioned'\n"
         "- The user asks about a topic you worked on before but don't have in current context\n"
@@ -549,7 +632,8 @@ SESSION_SEARCH_SCHEMA = {
         "phrases for exact match (\"docker networking\"), boolean (python NOT java), prefix (deploy*). "
         "IMPORTANT: Use OR between keywords for best results — FTS5 defaults to AND which misses "
         "sessions that only mention some terms. If a broad OR query returns nothing, try individual "
-        "keyword searches in parallel. Returns summaries of the top matching sessions."
+        "keyword searches in parallel. Use mode='extractive' for cheapest recall and mode='summarize' "
+        "when the snippets are not enough."
     ),
     "parameters": {
         "type": "object",
@@ -564,8 +648,14 @@ SESSION_SEARCH_SCHEMA = {
             },
             "limit": {
                 "type": "integer",
-                "description": "Max sessions to summarize (default: 3, max: 5).",
+                "description": "Max sessions to return (default: 3, max: 5).",
                 "default": 3,
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["extractive", "summarize"],
+                "description": "Retrieval mode. 'extractive' (default) returns BM25 snippets/context with zero LLM cost; 'summarize' sends compacted matching sessions to an auxiliary model for synthesized recaps.",
+                "default": "extractive",
             },
         },
         "required": [],
@@ -584,6 +674,7 @@ registry.register(
         query=args.get("query") or "",
         role_filter=args.get("role_filter"),
         limit=args.get("limit", 3),
+        mode=args.get("mode", "extractive"),
         db=kw.get("db"),
         current_session_id=kw.get("current_session_id")),
     check_fn=check_session_search_requirements,
